@@ -128,10 +128,17 @@ class SymmetricZOI(ResourceModel):
         grid_x = np.ascontiguousarray(gx.astype(np.float64, copy=False))
         grid_y = np.ascontiguousarray(gy.astype(np.float64, copy=False))
 
+        periodic = bool(getattr(self, "_periodic_boundary", False))
+        lx = float(self._lx) if periodic else 0.0
+        ly = float(self._ly) if periodic else 0.0
+
         out = symzoi.compute_belowground_resources(
             xe, ye, r_root,
             grid_x, grid_y,
-            float(self.mesh_size)
+            float(self.mesh_size),
+            periodic=periodic,
+            lx=lx,
+            ly=ly,
         )
         self.belowground_resources = np.asarray(out, dtype=np.float64)
 

@@ -21,8 +21,11 @@
 //   floating-point accumulation per plant. Results are bitwise identical across
 //   thread counts.
 // - Rectilinear non-decreasing grids use exact per-plant bounding-box pruning
-//   that preserves ascending grid-index order; arbitrary 2D grids fall back to
-//   full-grid traversal.
+//   (with periodic wrap splitting into up to two ordered index intervals per
+//   axis when periodic is enabled) that preserves ascending grid-index order;
+//   arbitrary 2D grids fall back to full-grid traversal.
+// - Optional periodic boundary conditions (periodic, lx, ly) apply the minimum
+//   image convention to match ResourceModel.wrapDistance in Python.
 // - n_threads is used if > 0; otherwise the OpenMP runtime maximum is used
 //   (respecting OMP_NUM_THREADS).
 //
@@ -55,11 +58,19 @@ namespace py = pybind11;
 
 namespace {
 
+struct IndexRange {
+    int lo;
+    int hi;
+};
+
+struct AxisWindow {
+    IndexRange ranges[2];
+    int count;
+};
+
 struct PlantWindow {
-    int col_lo;
-    int col_hi;
-    int row_lo;
-    int row_hi;
+    AxisWindow x;
+    AxisWindow y;
 };
 
 struct SymmetricZOIWorkspace {
@@ -81,54 +92,146 @@ SymmetricZOIWorkspace& get_workspace() {
     return workspace;
 }
 
-// Compute the exact inclusive index range [lo, hi] in a non-decreasing
-// coordinate vector where sqrt((coords[k] - pos)^2) <= radius.
-std::pair<int, int> compute_axis_window(
+void merge_axis_range(AxisWindow& window, int lo, int hi, int n) {
+    if (lo > hi) {
+        return;
+    }
+    if (window.count == 0) {
+        window.ranges[0] = {lo, hi};
+        window.count = 1;
+        return;
+    }
+
+    for (int k = 0; k < window.count; ++k) {
+        if (lo <= window.ranges[k].hi + 1 && hi >= window.ranges[k].lo - 1) {
+            window.ranges[k].lo = std::min(window.ranges[k].lo, lo);
+            window.ranges[k].hi = std::max(window.ranges[k].hi, hi);
+            if (window.count == 2 && window.ranges[0].hi + 1 >= window.ranges[1].lo) {
+                window.ranges[0].lo = std::min(window.ranges[0].lo, window.ranges[1].lo);
+                window.ranges[0].hi = std::max(window.ranges[0].hi, window.ranges[1].hi);
+                window.count = 1;
+            }
+            return;
+        }
+    }
+
+    if (window.count == 1) {
+        if (hi < window.ranges[0].lo) {
+            window.ranges[1] = window.ranges[0];
+            window.ranges[0] = {lo, hi};
+        } else {
+            window.ranges[1] = {lo, hi};
+        }
+        window.count = 2;
+        return;
+    }
+
+    // Fallback to the full axis if more than two disjoint ranges occur.
+    window.ranges[0] = {0, n - 1};
+    window.count = 1;
+}
+
+std::uint64_t axis_window_size(const AxisWindow& window) {
+    std::uint64_t total = 0;
+    for (int k = 0; k < window.count; ++k) {
+        total += static_cast<std::uint64_t>(
+            std::max(0, window.ranges[k].hi - window.ranges[k].lo + 1)
+        );
+    }
+    return total;
+}
+
+// Compute the exact ascending disjoint index ranges in a non-decreasing
+// coordinate vector where the (optionally periodic) 1D distance <= radius.
+AxisWindow compute_axis_window(
     const std::vector<double>& coords,
     double pos,
-    double radius
+    double radius,
+    bool periodic,
+    double period
 ) {
+    AxisWindow window{{{0, -1}, {0, -1}}, 0};
     const int n = static_cast<int>(coords.size());
     if (n <= 0) {
-        return {0, -1};
+        return window;
     }
 
     if (!std::isfinite(pos) || !std::isfinite(radius)) {
-        return {0, n - 1};
+        window.ranges[0] = {0, n - 1};
+        window.count = 1;
+        return window;
     }
 
     if (radius < 0.0) {
-        return {0, -1};
+        return window;
     }
 
-    auto lb_it = std::lower_bound(coords.begin(), coords.end(), pos - radius);
-    auto ub_it = std::upper_bound(coords.begin(), coords.end(), pos + radius);
-    int lo = static_cast<int>(lb_it - coords.begin());
-    int hi = static_cast<int>(ub_it - coords.begin()) - 1;
-
     auto inside = [&](int idx) {
-        const double delta = coords[idx] - pos;
+        double delta = coords[idx] - pos;
+        if (periodic) {
+            delta -= period * std::round(delta / period);
+        }
         return radius >= std::sqrt(delta * delta);
     };
 
-    // Expand if floating-point rounding in pos +/- radius clipped a boundary cell.
-    while (lo > 0 && inside(lo - 1)) {
-        --lo;
-    }
-    while (hi + 1 < n && inside(hi + 1)) {
-        ++hi;
+    auto collect_around_center = [&](double center) {
+        auto lb_it = std::lower_bound(coords.begin(), coords.end(), center - radius);
+        auto ub_it = std::upper_bound(coords.begin(), coords.end(), center + radius);
+        int lo = static_cast<int>(lb_it - coords.begin());
+        int hi = static_cast<int>(ub_it - coords.begin()) - 1;
+
+        // Expand if floating-point rounding in center +/- radius clipped a boundary cell.
+        while (lo > 0 && inside(lo - 1)) {
+            --lo;
+        }
+        while (hi + 1 < n && inside(hi + 1)) {
+            ++hi;
+        }
+
+        // Trim edge indices that cannot satisfy the Euclidean distance test even
+        // when the orthogonal displacement is zero.
+        while (lo <= hi && !inside(lo)) {
+            ++lo;
+        }
+        while (lo <= hi && !inside(hi)) {
+            --hi;
+        }
+
+        merge_axis_range(window, lo, hi, n);
+    };
+
+    if (!periodic) {
+        collect_around_center(pos);
+        return window;
     }
 
-    // Trim edge indices that cannot satisfy the Euclidean distance test even
-    // when the orthogonal displacement is zero.
-    while (lo <= hi && !inside(lo)) {
-        ++lo;
-    }
-    while (lo <= hi && !inside(hi)) {
-        --hi;
+    if (radius >= 0.5 * period) {
+        window.ranges[0] = {0, n - 1};
+        window.count = 1;
+        return window;
     }
 
-    return {lo, hi};
+    const double base = coords[0];
+    const double rel = pos - base;
+    if (!std::isfinite(rel) || std::abs(rel / period) > 1e12) {
+        window.ranges[0] = {0, n - 1};
+        window.count = 1;
+        return window;
+    }
+
+    double pos_rel = rel - period * std::floor(rel / period);
+    if (pos_rel < 0.0) {
+        pos_rel += period;
+    }
+    if (pos_rel >= period) {
+        pos_rel = 0.0;
+    }
+    const double pos_mod = base + pos_rel;
+
+    collect_around_center(pos_mod - period);
+    collect_around_center(pos_mod);
+    collect_around_center(pos_mod + period);
+    return window;
 }
 
 }  // namespace
@@ -141,6 +244,8 @@ std::pair<int, int> compute_axis_window(
 //   grid_x/y  : 2D (gy x gx) coordinate arrays for the grid
 //   mesh_size : grid mesh size (retained for API compatibility)
 //   n_threads : OpenMP thread count; -1 -> auto
+//   periodic  : enable periodic boundary conditions (default: false)
+//   lx, ly    : domain extents used when periodic is true
 // Returns
 //   1D (n_plants) float64 array with per-plant belowground resource factor in [0, 1]
 py::array_t<double> compute_belowground_resources(
@@ -150,7 +255,10 @@ py::array_t<double> compute_belowground_resources(
     py::array_t<double, py::array::c_style | py::array::forcecast> grid_x,
     py::array_t<double, py::array::c_style | py::array::forcecast> grid_y,
     double mesh_size,
-    int n_threads /* -1 -> auto */
+    int n_threads = -1, /* -1 -> auto */
+    bool periodic = false,
+    double lx = 0.0,
+    double ly = 0.0
 ) {
     (void)mesh_size;
 
@@ -190,6 +298,12 @@ py::array_t<double> compute_belowground_resources(
     const int gy = static_cast<int>(raw_gy);
     const int gx = static_cast<int>(raw_gx);
     const int grid_size = gy * gx;
+
+    if (periodic && (!std::isfinite(lx) || !std::isfinite(ly) || lx <= 0.0 || ly <= 0.0)) {
+        throw std::invalid_argument(
+            "lx and ly must be finite positive numbers when periodic is true"
+        );
+    }
 
     if (n_plants == 0) {
         return py::array_t<double>(0);
@@ -262,6 +376,14 @@ py::array_t<double> compute_belowground_resources(
         }
     }
 
+    if (is_rectilinear && periodic) {
+        const double x_span = x_coords[gx - 1] - x_coords[0];
+        const double y_span = y_coords[gy - 1] - y_coords[0];
+        if (x_span >= lx || y_span >= ly) {
+            is_rectilinear = false;
+        }
+    }
+
     cell_plant_count.assign(static_cast<std::size_t>(grid_size), 0);
     cell_begin.resize(static_cast<std::size_t>(n_plants));
     cell_end.resize(static_cast<std::size_t>(n_plants));
@@ -316,12 +438,8 @@ py::array_t<double> compute_belowground_resources(
         cumulative_work[0] = 0;
         for (int i = 0; i < n_plants; ++i) {
             const PlantWindow& window = windows[i];
-            const std::uint64_t cols = static_cast<std::uint64_t>(
-                std::max(0, window.col_hi - window.col_lo + 1)
-            );
-            const std::uint64_t rows = static_cast<std::uint64_t>(
-                std::max(0, window.row_hi - window.row_lo + 1)
-            );
+            const std::uint64_t cols = axis_window_size(window.x);
+            const std::uint64_t rows = axis_window_size(window.y);
             cumulative_work[i + 1] = cumulative_work[i] + rows * cols;
         }
         set_work_boundaries(thread_count);
@@ -333,13 +451,9 @@ py::array_t<double> compute_belowground_resources(
         if (requested_thread_count < 4) {
             for (int i = 0; i < n_plants; ++i) {
                 const double r_with_tol = pr[i] + allowed_error;
-                const auto col_range = compute_axis_window(x_coords, px[i], r_with_tol);
-                const auto row_range = compute_axis_window(y_coords, py_[i], r_with_tol);
                 windows[i] = {
-                    col_range.first,
-                    col_range.second,
-                    row_range.first,
-                    row_range.second
+                    compute_axis_window(x_coords, px[i], r_with_tol, periodic, lx),
+                    compute_axis_window(y_coords, py_[i], r_with_tol, periodic, ly)
                 };
             }
             prepare_rectilinear_boundaries();
@@ -393,13 +507,9 @@ py::array_t<double> compute_belowground_resources(
 #endif
             for (int i = 0; i < n_plants; ++i) {
                 const double r_with_tol = pr[i] + allowed_error;
-                const auto col_range = compute_axis_window(x_coords, px[i], r_with_tol);
-                const auto row_range = compute_axis_window(y_coords, py_[i], r_with_tol);
                 windows[i] = {
-                    col_range.first,
-                    col_range.second,
-                    row_range.first,
-                    row_range.second
+                    compute_axis_window(x_coords, px[i], r_with_tol, periodic, lx),
+                    compute_axis_window(y_coords, py_[i], r_with_tol, periodic, ly)
                 };
             }
 
@@ -424,30 +534,75 @@ py::array_t<double> compute_belowground_resources(
                 cells.reserve(static_cast<std::size_t>(candidate_work));
             }
 
-            for (int i = plant_begin; i < plant_end; ++i) {
-                cell_begin[i] = cells.size();
+            if (periodic) {
+                for (int i = plant_begin; i < plant_end; ++i) {
+                    cell_begin[i] = cells.size();
 
-                const double x = px[i];
-                const double y = py_[i];
-                const double r_with_tol = pr[i] + allowed_error;
-                const PlantWindow& window = windows[i];
+                    const double x = px[i];
+                    const double y = py_[i];
+                    const double r_with_tol = pr[i] + allowed_error;
+                    const PlantWindow& window = windows[i];
 
-                for (int row = window.row_lo; row <= window.row_hi; ++row) {
-                    const double dy = y_coords[row] - y;
-                    const double dy2 = dy * dy;
-                    const int row_offset = row * gx;
+                    for (int yr = 0; yr < window.y.count; ++yr) {
+                        const int row_lo = window.y.ranges[yr].lo;
+                        const int row_hi = window.y.ranges[yr].hi;
+                        for (int row = row_lo; row <= row_hi; ++row) {
+                            double dy = y_coords[row] - y;
+                            dy -= ly * std::round(dy / ly);
+                            const double dy2 = dy * dy;
+                            const int row_offset = row * gx;
 
-                    for (int col = window.col_lo; col <= window.col_hi; ++col) {
-                        const double dx = x_coords[col] - x;
-                        const double dist = std::sqrt(dx * dx + dy2);
-                        if (r_with_tol >= dist) {
-                            cells.push_back(row_offset + col);
+                            for (int xr = 0; xr < window.x.count; ++xr) {
+                                const int col_lo = window.x.ranges[xr].lo;
+                                const int col_hi = window.x.ranges[xr].hi;
+                                for (int col = col_lo; col <= col_hi; ++col) {
+                                    double dx = x_coords[col] - x;
+                                    dx -= lx * std::round(dx / lx);
+                                    const double dist = std::sqrt(dx * dx + dy2);
+                                    if (r_with_tol >= dist) {
+                                        cells.push_back(row_offset + col);
+                                    }
+                                }
+                            }
                         }
                     }
-                }
 
-                cell_end[i] = cells.size();
-                plant_counts[i] = static_cast<double>(cell_end[i] - cell_begin[i]);
+                    cell_end[i] = cells.size();
+                    plant_counts[i] = static_cast<double>(cell_end[i] - cell_begin[i]);
+                }
+            } else {
+                for (int i = plant_begin; i < plant_end; ++i) {
+                    cell_begin[i] = cells.size();
+
+                    const double x = px[i];
+                    const double y = py_[i];
+                    const double r_with_tol = pr[i] + allowed_error;
+                    const PlantWindow& window = windows[i];
+
+                    if (window.y.count > 0 && window.x.count > 0) {
+                        const int row_lo = window.y.ranges[0].lo;
+                        const int row_hi = window.y.ranges[0].hi;
+                        const int col_lo = window.x.ranges[0].lo;
+                        const int col_hi = window.x.ranges[0].hi;
+
+                        for (int row = row_lo; row <= row_hi; ++row) {
+                            const double dy = y_coords[row] - y;
+                            const double dy2 = dy * dy;
+                            const int row_offset = row * gx;
+
+                            for (int col = col_lo; col <= col_hi; ++col) {
+                                const double dx = x_coords[col] - x;
+                                const double dist = std::sqrt(dx * dx + dy2);
+                                if (r_with_tol >= dist) {
+                                    cells.push_back(row_offset + col);
+                                }
+                            }
+                        }
+                    }
+
+                    cell_end[i] = cells.size();
+                    plant_counts[i] = static_cast<double>(cell_end[i] - cell_begin[i]);
+                }
             }
         } else {
             for (int i = plant_begin; i < plant_end; ++i) {
@@ -458,8 +613,12 @@ py::array_t<double> compute_belowground_resources(
                 const double r_with_tol = pr[i] + allowed_error;
 
                 for (int idx = 0; idx < grid_size; ++idx) {
-                    const double dx = pgx[idx] - x;
-                    const double dy = pgy[idx] - y;
+                    double dx = pgx[idx] - x;
+                    double dy = pgy[idx] - y;
+                    if (periodic) {
+                        dx -= lx * std::round(dx / lx);
+                        dy -= ly * std::round(dy / ly);
+                    }
                     const double dist = std::sqrt(dx * dx + dy * dy);
                     if (r_with_tol >= dist) {
                         cells.push_back(idx);
@@ -539,6 +698,9 @@ PYBIND11_MODULE(symzoi, m) {
         py::arg("grid_x"),
         py::arg("grid_y"),
         py::arg("mesh_size"),
-        py::arg("n_threads") = -1
+        py::arg("n_threads") = -1,
+        py::arg("periodic") = false,
+        py::arg("lx") = 0.0,
+        py::arg("ly") = 0.0
     );
 }

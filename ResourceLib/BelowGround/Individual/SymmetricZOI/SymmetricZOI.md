@@ -8,6 +8,10 @@ For example, in `pyMANGA.PlantModelLib.Bettina`, this is radius of the root plat
 This concepts assumes that a plant without neighbors gets 100% of the available resource.
 There is no temporal variation in resource availability.
 
+# C++ Backend
+
+This module supports an optional C++ backend for accelerated computation. The C++ kernel uses deterministic OpenMP parallelism: occupied grid cells are collected in private thread buffers, merged into exact per-cell occupancy counts, and accumulated per plant in fixed ascending grid-index order, preserving bitwise-identical results across thread counts. Set `OMP_NUM_THREADS` to limit the thread count. See `pyMANGA.ResourceLib` for compilation instructions and configuration details.
+
 # Usage
 
 ```xml

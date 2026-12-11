@@ -126,6 +126,10 @@ class AsymmetricZOI(ResourceModel):
         grid_x = np.ascontiguousarray(gx.astype(np.float64, copy=False))
         grid_y = np.ascontiguousarray(gy.astype(np.float64, copy=False))
 
+        periodic = bool(getattr(self, "_periodic_boundary", False))
+        lx = float(self._lx) if periodic else 0.0
+        ly = float(self._ly) if periodic else 0.0
+
         out = asymzoi.compute_aboveground_resources(
             xe,
             ye,
@@ -135,7 +139,10 @@ class AsymmetricZOI(ResourceModel):
             grid_x,
             grid_y,
             bool(self.curved_crown),
-            float(self.mesh_size) if hasattr(self, "mesh_size") else 1.0
+            float(self.mesh_size) if hasattr(self, "mesh_size") else 1.0,
+            periodic=periodic,
+            lx=lx,
+            ly=ly,
         )
 
         self.aboveground_resources = np.asarray(out, dtype=np.float64)

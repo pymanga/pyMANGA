@@ -108,13 +108,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPYBIND11_FINDPYTHON=ON \
 
 ### Controlling OpenMP thread count
 
-All C++ backends (`asymzoi`, `symzoi`, `fonzoi`) use OpenMP. Their low-level pybind11 functions accept an optional `n_threads` argument. The FON and SymmetricZOI backends use the OpenMP runtime maximum when that argument is omitted, so their thread count can be controlled with the standard environment variable:
+All C++ backends (`asymzoi`, `symzoi`, `fonzoi`) use OpenMP and support periodic boundary conditions (`<periodic_boundary> True </periodic_boundary>` at the `<resources>` level). Their low-level pybind11 functions accept an optional `n_threads` argument and use the OpenMP runtime maximum when that argument is omitted, so their thread count can be controlled with the standard environment variable:
 
 ```bash
 export OMP_NUM_THREADS=4
 ```
 
-No thread configuration is needed in the XML project file. `asymzoi` retains its existing automatic processor selection when its low-level `n_threads` argument is omitted. If OpenMP is not installed, the build still succeeds but runs single-threaded.
+No thread configuration is needed in the XML project file. If OpenMP is not installed, the build still succeeds but runs single-threaded.
 
 ## Performance Notes
 
